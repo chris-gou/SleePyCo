@@ -148,6 +148,7 @@ def main():
     parser.add_argument('--config', type=str, help='config file path')
     parser.add_argument('--resume', type=bool, default=False, help='resume from checkpoint')
     parser.add_argument('--override', type=str, help='config override path')
+    parser.add_argument('--name', type=str, help='name of the experiment')
     args = parser.parse_args()
     print('[INFO] Arguments: {}'.format(args))
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"   
@@ -163,7 +164,8 @@ def main():
             override_config = json.load(f)
         update_config(config, override_config)
     config['name'] = os.path.basename(args.config).replace('.json', '') if not config.get('name') else config['name']
-
+    if args.name:
+        config['name'] += f"_{args.name}"
     try:
         for fold in range(1, config['dataset']['num_splits'] + 1):
             trainer = OneFoldTrainer(args, fold, config)

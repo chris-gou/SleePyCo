@@ -36,7 +36,7 @@ class OneFoldEvaluator(OneFoldTrainer):
         self.model = self.build_model()
         self.loader_dict = self.build_dataloader()
         
-        self.criterion = nn.CrossEntropyLoss()
+        self.criterion = nn.CrossEntropyLoss(ignore_index=-1)
         self.ckpt_path = os.path.join('checkpoints', config['name'])
         self.ckpt_name = 'ckpt_fold-{0:02d}.pth'.format(self.fold)
         self.events = EventMarker()
@@ -62,7 +62,7 @@ class OneFoldEvaluator(OneFoldTrainer):
             test_loader = DataLoader(dataset=test_dataset, batch_size=1, shuffle=False, num_workers=0)
         else:
             test_loader = DataLoader(dataset=test_dataset, batch_size= self.tp_cfg['batch_size'], shuffle=False,
-                          num_workers=4*len(self.args.gpu.split(",")), pin_memory=True)
+                          num_workers=10*len(self.args.gpu.split(",")), pin_memory=True)
         print('[INFO] Dataloader prepared')
         return {'test': test_loader} 
    
@@ -84,6 +84,9 @@ class OneFoldEvaluator(OneFoldTrainer):
         if self.device.type == 'cpu':
             print('[INFO] Loading model on CPU')
             state_dict = {k.replace('module.', ''): v for k, v in state_dict.items()} # remove module prefix if DataParallel was not used
+
+        print("ckpt conv keys:", [k for k in state_dict if 'conv_c' in k])
+        print("model conv keys:", [k for k in self.model.state_dict() if 'conv_c' in k])
         self.model.load_state_dict(state_dict)
         print('[INFO] Model loaded from {}'.format(os.path.join(self.ckpt_path, self.ckpt_name)))
 
@@ -137,6 +140,9 @@ def main():
 
         for fold in range(1, config['dataset']['num_splits'] + 1):
             evaluator = OneFoldEvaluator(args, fold, config)
+            print(f"[INFO] Evaluating fold {fold} for config: {config['name']} with device: {evaluator.device}")
+            print("num_scales:", config['feature_pyramid']['num_scales'])
+
             y_true, y_pred, latency_stats, inference_times, cpu_stats = evaluator.run()
             Y_true = np.concatenate([Y_true, y_true])
             Y_pred = np.concatenate([Y_pred, y_pred])

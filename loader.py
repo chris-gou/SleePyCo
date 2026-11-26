@@ -7,7 +7,7 @@ from torch.utils.data import Dataset
 from tqdm import tqdm
 from scipy.signal import resample_poly
 import zipfile
- 
+import struct 
  
 def npz_shape(path, key='x'):
     """Shape of one array inside an .npz, read from the header only (no data load)."""
@@ -17,6 +17,20 @@ def npz_shape(path, key='x'):
         shape, _, _ = read(f)
     return shape
  
+def npz_mmap(path, key='x'):
+    """Memory-map one array inside an UNCOMPRESSED .npz (no data load)."""
+    with zipfile.ZipFile(path) as z:
+        info = z.getinfo(f'{key}.npy')
+    with open(path, 'rb') as f:
+        f.seek(info.header_offset)
+        name_len, extra_len = struct.unpack('<HH', f.read(30)[26:30])
+        f.seek(info.header_offset + 30 + name_len + extra_len)
+        major, _ = np.lib.format.read_magic(f)
+        read = np.lib.format.read_array_header_1_0 if major == 1 else np.lib.format.read_array_header_2_0
+        shape, fortran, dtype = read(f)
+        offset = f.tell()
+    return np.memmap(path, dtype=dtype, mode='r', offset=offset, shape=shape,
+                     order='F' if fortran else 'C')
 DB_PATH = "/mnt/truenas_db/user/christina"
 
 class EEGDataLoader(Dataset):
@@ -51,7 +65,7 @@ class EEGDataLoader(Dataset):
         if self.epoch_duration != 30:
             # check first if the data is actually pre-split
             
-            hop = int((self.hop if self.hop>0 else self.epoch_duration) * self.fs)
+            hop = int((self.hop if self.hop>0 else self.epoch_duration) * self.sr)
             if self.dset_name == 'SHHS':
                 print(f"[INFO] Using lazy splitting for SHHS with epoch duration {self.epoch_duration}s and hop {hop} samples")
                 self.inputs, self.labels, self.epochs = self.split_pre_epoched_lazy(self.inputs, self.labels, window, hop)
@@ -88,6 +102,25 @@ class EEGDataLoader(Dataset):
         flat = resample_poly(x.reshape(-1), self.sr, fs)
         return flat.reshape(n, -1).astype(np.float32)
 
+    def _load(self, path, mmap_mode=None):
+        """Keep the last subject in memory, resampled to self.sr (one per worker)."""
+        if getattr(self, '_cached_path', None) != path:
+            with np.load(path) as f:
+                self._cached = {'x': self._to_target_sr(f['x'], int(f['fs'])), 'y': f['y']}
+            self._cached_path = path
+        return self._cached
+
+    def _raw(self, file_idx):
+        """Memory-mapped raw signal and its fs for one SHHS subject."""
+        if not hasattr(self, '_raw_cache'):
+            self._raw_cache = {}
+        if file_idx not in self._raw_cache:
+            p = self.inputs[file_idx]
+            with np.load(p) as f:
+                fs = int(f['fs'])
+            self._raw_cache[file_idx] = (npz_mmap(p), fs)
+        return self._raw_cache[file_idx]
+    
     def __getitem__(self, idx):
         n_sample = int(self.epoch_duration) * self.sr * self.seq_len
         file_idx, start, seq_len = self.epochs[idx]
@@ -95,16 +128,16 @@ class EEGDataLoader(Dataset):
 
         if self.epoch_duration != 30 and self.dset_name == 'SHHS':
             window = int(self.epoch_duration * self.sr)
-            hop = int((self.hop if self.hop > 0 else self.epoch_duration) * self.fs)
+            hop = int((self.hop if self.hop > 0 else self.epoch_duration) * self.sr)
             starts = list(range(0, int(30 * self.sr) - window + 1, hop))
             sub_per_base = len(starts)
 
-            if not hasattr(self, '_mmap_cache'):
-                self._mmap_cache = {}
-            if file_idx not in self._mmap_cache:
-                self._mmap_cache[file_idx] = np.load(self.inputs[file_idx], mmap_mode='r')
-            npz_file = self._mmap_cache[file_idx]
-
+            # if not hasattr(self, '_mmap_cache'):
+            #     self._mmap_cache = {}
+            # if file_idx not in self._mmap_cache:
+            #     self._mmap_cache[file_idx] = np.load(self.inputs[file_idx], mmap_mode='r')
+            # # npz_file = self._mmap_cache[file_idx]
+            npz_file = self._load(self.inputs[file_idx])  # load the file if not already cached
             # npz_file = np.load(self.inputs[file_idx], mmap_mode='r')
             raw_inputs = []
             raw_labels = []
@@ -171,13 +204,13 @@ class EEGDataLoader(Dataset):
         with np.load(data) as f:
             x = f['x']
             fs = int(f['fs'])
- 
+        x = self._to_target_sr(x, fs)
         if self.epoch_duration == 30:
             return self._to_target_sr(x, fs), labels
  
         # SHHS sub-epochs: same windows and order as the lazy branch of __getitem__
         window = int(self.epoch_duration * self.sr)
-        hop = int((self.hop if self.hop > 0 else self.epoch_duration) * self.fs)
+        hop = int((self.hop if self.hop > 0 else self.epoch_duration) * self.sr)
         starts = range(0, int(30 * self.sr) - window + 1, hop)
         x = np.stack([x[:, s:s + window] for s in starts], axis=1).reshape(-1, window)
         return x, labels
@@ -294,34 +327,22 @@ class EEGDataLoader(Dataset):
         
         return new_inputs, new_labels, new_epochs
 
-    def split_pre_epoched_lazy(self, inputs, labels, window, hop): 
-        new_epochs, new_labels_flat,new_inputs, file_idx = [], [], [], 0
+    def split_pre_epoched_lazy(self, inputs, labels, window, hop):
+        window = int(self.epoch_duration * self.sr)
+        sub = len(range(0, 30 * self.sr - window + 1, hop))  # windows per 30 s at target rate
+        new_inputs, new_labels, new_epochs, file_idx = [], [], [], 0
 
         for x_file, y_file in tqdm(zip(inputs, labels)):
-            if isinstance(x_file, str):
-                N, base_len = npz_shape(x_file)[:2]
-            else:
-                N, base_len = x_file.shape[0], x_file.shape[1]
-                
-            assert base_len >= window
-            starts = list(range(0, base_len - window + 1, hop))
-
-            sub_labels = []
-            for i in range(N):
-                for s in starts:
-                    sub_labels.append(y_file[i])
-
+            N = npz_shape(x_file)[0] if isinstance(x_file, str) else x_file.shape[0]
+            sub_labels = np.repeat(np.asarray(y_file[:N]), sub)
+            sub_labels = np.where((sub_labels >= 0) & (sub_labels < 5), sub_labels, -1)
             if len(sub_labels) < self.seq_len:
-                # print(f"[WARN] file {file_idx} skipped: only {len(sub_labels)} sub-windows")
-                # file_idx += 1
                 continue
 
-            sub_labels = np.array(sub_labels, dtype=y_file.dtype)
             new_inputs.append(x_file)
-            new_labels_flat.append(sub_labels)
-
+            new_labels.append(sub_labels)
             for i in range(len(sub_labels) - self.seq_len + 1):
                 new_epochs.append([file_idx, i, self.seq_len])
             file_idx += 1
 
-        return new_inputs, new_labels_flat, new_epochs
+        return new_inputs, new_labels, new_epochs

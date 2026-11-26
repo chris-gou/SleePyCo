@@ -179,6 +179,12 @@ class OneFoldTrainer:
             for r in results:
                 label = r['label'].view(-1).to(self.device)
                 output_sum = r['output_sum'].to(self.device)
+                valid = label != -1
+                if valid.sum() == 0:
+                    continue
+                label = label[valid]
+                output_sum = output_sum[valid]
+                label = label.masked_fill((label < 0) | (label > 4), -1)
                 loss = self.criterion(output_sum, label)
                 eval_loss += loss.item()
                 total += label.size(0)
@@ -188,6 +194,11 @@ class OneFoldTrainer:
                 y_pred = np.concatenate([y_pred, output_sum.cpu().numpy()])
         else:
             for i, (inputs, labels) in enumerate(self.loader_dict[mode]):
+                valid = labels != -1
+                valid = valid & (labels >= 0) & (labels <= 4)
+                if valid.sum() == 0:
+                    continue
+                inputs, labels = inputs[valid], labels[valid]
                 loss = 0
                 total += labels.size(0)
                 inputs = inputs.to(self.device)
@@ -337,6 +348,8 @@ def main():
     parser.add_argument('--override', type=str, help='config override path')
     parser.add_argument('--streaming', action='store_true', help='enable streaming evaluation mode')
     parser.add_argument('--resume', action='store_true', help='resume training from checkpoint')
+    parser.add_argument('--name', type=str, help='name of the experiment')
+
     args = parser.parse_args()
 
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"   
@@ -351,7 +364,8 @@ def main():
         with open(args.override) as f:
             override_config = json.load(f)
         update_config(config, override_config)
-    
+    if args.name:
+        config['name'] += f"_{args.name}"
     if config['name'] is None:
         config['name'] = os.path.basename(args.config).replace('.json', '') 
     Y_true = np.zeros(0)
