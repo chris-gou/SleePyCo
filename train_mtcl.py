@@ -62,15 +62,18 @@ class OneFoldTrainer:
         return model
     
     def build_dataloader(self):
+        nw = 2
+        bs = self.tp_cfg['batch_size']
         train_dataset = EEGDataLoader(self.cfg, self.fold, set='train')
-        train_loader = DataLoader(dataset=train_dataset, batch_size=self.tp_cfg['batch_size'], shuffle=True, num_workers=4*len(self.args.gpu.split(",")), pin_memory=True)
+        train_loader = DataLoader(train_dataset, batch_size=bs, shuffle=True, num_workers=nw, pin_memory=True)
         val_dataset = EEGDataLoader(self.cfg, self.fold, set='val')
-        val_loader = DataLoader(dataset=val_dataset, batch_size=self.tp_cfg['batch_size'], shuffle=False, num_workers=4*len(self.args.gpu.split(",")), pin_memory=True)
-        test_dataset = EEGDataLoader(self.cfg, self.fold, set='test')
-        test_loader = DataLoader(dataset=test_dataset, batch_size=self.tp_cfg['batch_size'], shuffle=False, num_workers=4*len(self.args.gpu.split(",")), pin_memory=True)
+        val_loader = DataLoader(val_dataset, batch_size=bs, shuffle=False, num_workers=nw, pin_memory=True)
         print('[INFO] Dataloader prepared')
+        return {'train': train_loader, 'val': val_loader}
 
-        return {'train': train_loader, 'val': val_loader, 'test': test_loader}
+    def build_test_loader(self):
+        test_dataset = EEGDataLoader(self.cfg, self.fold, set='test')
+        return DataLoader(test_dataset, batch_size=self.tp_cfg['batch_size'], shuffle=False, num_workers=0)
     
     def activate_train_mode(self):
         self.model.train()
@@ -174,15 +177,18 @@ class OneFoldTrainer:
             streamer = StreamingEvaluator(self.model, self.device, gpu_handle=handle, seq_len=seq_len, max_preds=getattr(self.args, 'max_preds', None))
             print(f"[INFO] Streaming evaluation enabled for mode: {mode}")
             # show progress bar for streaming evaluation
+
+            import gc
+            del self.loader_dict
+            gc.collect()
+            test_loader = self.build_test_loader()
             
-            results = streamer.run(self.loader_dict['test'].dataset)
+            results = streamer.run(test_loader.dataset)
             print(f"[INFO] Streaming evaluation completed for mode: {mode}")
             if handle is not None:
                 pynvml.nvmlShutdown()
 
             inference_times = [r['latency_ms'] for r in results]
-            gpu_utils = [r['gpu_util'] for r in results]
-            gpu_mems = [r['gpu_mem_mb'] for r in results]
             for r in results:
                 label = r['label'].view(-1).to(self.device)
                 output_sum = r['output_sum'].to(self.device)
