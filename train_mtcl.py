@@ -33,7 +33,7 @@ class OneFoldTrainer:
         self.model = self.build_model()
         self.loader_dict = self.build_dataloader()
         
-        self.criterion = nn.CrossEntropyLoss()
+        self.criterion = nn.CrossEntropyLoss(ignore_index=-1)
         self.activate_train_mode()
         self.optimizer = optim.Adam([p for p in self.model.parameters() if p.requires_grad], lr=self.tp_cfg['lr'], weight_decay=self.tp_cfg['weight_decay'])
         
@@ -99,10 +99,17 @@ class OneFoldTrainer:
 
         for i, (inputs, labels) in enumerate(self.loader_dict['train']):
             loss = 0
-            total += labels.size(0)
+            
             inputs = inputs.to(self.device)
             labels = labels.view(-1).to(self.device)
+            labels = labels.masked_fill((labels < 0) | (labels > 4), -1)
 
+            valid = labels >= 0
+            if not valid.any():
+                print(f"[INFO] Skipping batch {i} in epoch {epoch} due to all invalid labels.")
+                continue
+            total += valid.sum().item()
+    
             outputs = self.model(inputs)
             outputs_sum = torch.zeros_like(outputs[0])
 
@@ -124,7 +131,7 @@ class OneFoldTrainer:
 
             train_loss += loss.item()
             predicted = torch.argmax(outputs_sum, 1)
-            correct += predicted.eq(labels).sum().item()
+            correct += (predicted[valid] == labels[valid]).sum().item()
             self.train_iter += 1
 
             progress_bar(i, len(self.loader_dict['train']), 'Loss: %.3f | Acc: %.3f%% (%d/%d)'
@@ -180,6 +187,7 @@ class OneFoldTrainer:
                 label = r['label'].view(-1).to(self.device)
                 output_sum = r['output_sum'].to(self.device)
                 valid = label != -1
+                valid = valid & (label >= 0) & (label <= 4)
                 if valid.sum() == 0:
                     continue
                 label = label[valid]
@@ -306,6 +314,9 @@ class OneFoldTrainer:
                 print('\n[INFO] Fold: {}, Epoch: {}'.format(self.fold, epoch))
                 self.events.mark(f"Start epoch {epoch}")  # Mark the start of the epoch
                 accum_steps = 64 // self.tp_cfg['batch_size']
+                accum_steps = max(1, 64 // self.tp_cfg['batch_size'])
+                if accum_steps != 1:
+                    print(f'[INFO] Using gradient accumulation with {accum_steps} steps.')
                 self.train_one_epoch(epoch, accum_steps=accum_steps)
                 trained_epochs += 1
                 if self.early_stopping.early_stop:
